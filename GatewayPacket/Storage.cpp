@@ -12,13 +12,11 @@
 #include <time.h>
 
 #include "Storage.h"
-#include "Schedule.h"
+#include "WifiProfiles.h"
+
 #include <esp_timer.h>
-#include <HTTPClient.h>
-#include "Endpoint.h"
-#if __has_include("ServerConfig.h")
-#include "ServerConfig.h"
-#endif
+#include "TbLink.h"
+#include "TbPayload.h"
 namespace { void resetScan(); }
 constexpr char GATEWAY_ID[]="gw-01";
 // Credentials come from SD or the last working profile in NVS.
@@ -50,10 +48,11 @@ bool mountCard() {
 }
 } // namespace
 constexpr uint32_t NET_WAIT = 15000, NET_PAUSE = 30000;
-constexpr size_t RECORD_LIMIT = 1536, RAM_SLOTS = 8, LOG_SLOTS = 24;
+constexpr size_t RECORD_LIMIT = 2304, RAM_SLOTS = 8, LOG_SLOTS = 24;
 Preferences prefs;
 bool prefsReady, card, cardKnown, configMissingLogged;
-String sdSsid, sdPass, savedSsid, savedPass, currentSsid, currentPass;
+FarmWifiProfiles sdProfiles;
+String savedSsid, savedPass, currentSsid, currentPass;
 size_t candidate;
 uint32_t attemptAt, retryAt;
 bool attempting, connected;
@@ -119,14 +118,13 @@ void flushLogs() {
 bool profileValid(const String& ssid, const String& pass) {
   return ssid.length() && ssid.length() <= 32 && pass.length() <= 64;
 }
-bool readWifiPath(const char* path,String& ssid, String& pass) {
-  File f = SD.open(path);
-  if (!f || f.size() > 1024) return false;
+bool readWifiPath(const char* path,FarmWifiProfiles& next) {
+  File f=SD.open(path);
+  if(!f || f.size()>4096)return false;
   JsonDocument d;
-  if (deserializeJson(d, f) || !d["ssid"].is<const char*>() ||
-      !d["password"].is<const char*>()) return false;
-  ssid = d["ssid"].as<String>(); pass = d["password"].as<String>();
-  return profileValid(ssid, pass);
+  if(deserializeJson(d,f))return false;
+  f.close();
+  return next.parse(d.as<JsonObjectConst>());
 }
 constexpr char CONFIG[] = "/config/wifi.json";
 uint32_t capacityMiB;
@@ -146,25 +144,22 @@ void inspectCard() {
     cardKnown = true;
   }
   if (!card) { configMissingLogged=false; return; }  // Keep active SD credentials in RAM.
-  if (!mkdirIfMissing("/readings")) event("readings_directory_unavailable");
-  String s, p;
-  if (readWifiPath(CONFIG,s,p)) {
+  if (!mkdirIfMissing("/tbreadings")) event("readings_directory_unavailable");
+  FarmWifiProfiles next;
+  if(readWifiPath(CONFIG,next)){
     configMissingLogged=false;
-    if (s != sdSsid || p != sdPass) {
-      sdSsid = s; sdPass = p;
-      candidate = 0; retryAt = millis();
-      if (s != currentSsid || p != currentPass) {
-        WiFi.disconnect(false, false); attempting = connected = false;
+    if(!sdProfiles.equals(next)){
+      sdProfiles=next;
+      candidate=0;retryAt=millis();
+      if(!sdProfiles.contains(currentSsid,currentPass)){
+        WiFi.disconnect(false,false);attempting=connected=false;
       }
-      event("sd_wifi_config_loaded");
+      event(String("sd_wifi_profiles=")+unsigned(sdProfiles.count));
     }
-  } else {
-    if (sdSsid.length() && currentSsid==sdSsid && currentPass==sdPass) {
-      WiFi.disconnect(false,false); attempting=connected=false;
-      retryAt=millis(); candidate=0;
-    }
-    sdSsid=""; sdPass="";
-    if (!configMissingLogged) event("sd_wifi_missing_or_invalid_using_flash");
+  }else{
+    // Keep a previously validated list during a transient read failure.
+    if(!configMissingLogged) event(sdProfiles.count ?
+        "sd_wifi_invalid_using_ram":"sd_wifi_missing_or_invalid_using_flash");
     configMissingLogged=true;
   }
 }
@@ -192,21 +187,23 @@ void networkTick() {
     event("wifi_attempt_timeout");
   }
   if (!due(now, retryAt)) return;
-  constexpr size_t count = 2;
-  while (candidate < count) {
-    size_t i = candidate++;
-    String s = i == 0 ? sdSsid : savedSsid;
-    String p = i == 0 ? sdPass : savedPass;
-    if (!profileValid(s,p) || (i && s == sdSsid && p == sdPass)) continue;
-    currentSsid = s; currentPass = p;
-    WiFi.begin(s.c_str(),p.c_str()); attempting = true; attemptAt = now;
-    event(i == 0 ? "wifi_try_sd" : "wifi_try_flash"); return;
+  while(candidate<=sdProfiles.count){
+    const size_t i=candidate++;
+    const bool flash=(i==sdProfiles.count);
+    const String& s=flash?savedSsid:sdProfiles.entries[i].ssid;
+    const String& p=flash?savedPass:sdProfiles.entries[i].password;
+    if(!profileValid(s,p) || (flash && sdProfiles.contains(s,p)))continue;
+    currentSsid=s;currentPass=p;
+    WiFi.begin(s.c_str(),p.c_str());attempting=true;attemptAt=now;
+    if(flash)event("wifi_try_flash");
+    else event(String("wifi_try_sd_")+unsigned(i+1));
+    return;
   }
   candidate = 0; retryAt = now + NET_PAUSE;
 }
 bool saveReading(const Record& r) {
-  String dir = "/readings/" + r.day;
-  if (!card || !mkdirIfMissing("/readings") || !mkdirIfMissing(dir) ||
+  String dir = "/tbreadings/" + r.day;
+  if (!card || !mkdirIfMissing("/tbreadings") || !mkdirIfMissing(dir) ||
       !mkdirIfMissing(dir + "/pending") || !mkdirIfMissing(dir + "/sent")) return false;
   String base = dir + "/pending/" + r.id;
   if (SD.exists((base+".json").c_str()) || SD.exists((dir+"/sent/"+r.id+".json").c_str())) return true;
@@ -219,43 +216,17 @@ bool saveReading(const Record& r) {
   return SD.rename(tmp.c_str(), (base + ".json").c_str());
 }
 namespace {
-Schedule schedule;
-Record latest;
 String priorityPath, scheduledPath;
-uint64_t retrySchedule=0;
-uint64_t monotonicMs() { return uint64_t(esp_timer_get_time())/1000; }
-
 bool queueRecord(const Record& r, bool urgent) {
   if (saveReading(r)) {
     String& path=urgent?priorityPath:scheduledPath;
-    path="/readings/"+r.day+"/pending/"+r.id+".json";
+    path="/tbreadings/"+r.day+"/pending/"+r.id+".json";
     return true;
   }
   if (ramCount==RAM_SLOTS) { event("upload_queue_full id="+r.id); return false; }
   ram[(ramHead+ramCount++)%RAM_SLOTS]=r;
   event("reading_queued_in_ram id="+r.id);
   return true;
-}
-bool queueScheduled(uint64_t now) {
-  if (!queueRecord(latest,false)) { retrySchedule=now+2000; return false; }
-  schedule.queued(now);
-  Serial.printf("[Schedule] queued %s, next in 300 s\n",latest.id.c_str());
-  latest=Record{};
-  return true;
-}
-void scheduledTick() {
-  const uint64_t now=monotonicMs();
-  if (now>=retrySchedule && schedule.ready(now)) queueScheduled(now);
-}
-bool logLocal(const Record& r) {
-  String dir="/readings/"+r.day;
-  if (!card || !mkdirIfMissing(dir)) return false;
-  File f=SD.open((dir+"/local.jsonl").c_str(),FILE_APPEND);
-  if (!f) return false;
-  const String line=r.json+"\n";
-  bool ok=f.print(line)==line.length();
-  f.close();
-  return ok;
 }
 }
 bool submitReading(JsonObjectConst values) {
@@ -268,68 +239,26 @@ bool submitReading(JsonObjectConst values) {
   d["reading_id"]=r.id; d["gateway_id"]=GATEWAY_ID;
   if (clockValid()) d["received_at_utc"]=stamp(false);
   else { d["received_at_utc"]=nullptr; d["received_uptime_ms"]=millis(); }
-  if (measureJson(d)>RECORD_LIMIT) { event("reading_oversize"); return false; }
-  serializeJson(d,r.json);
-  if (values["trigger"]=="requested") return queueRecord(r,true);
-  const uint64_t now=monotonicMs();
-  latest=r;
-  schedule.observe(now);
-  if (schedule.ready(now)) return queueScheduled(now);
-  if (card && !logLocal(r)) { event("local_log_failed id="+r.id); return false; }
-  return true;
+  if (d.overflowed() || measureJson(d)>RECORD_LIMIT) { event("reading_oversize"); return false; }
+  if(serializeJson(d,r.json)!=measureJson(d))return false;
+  return queueRecord(r, !(values["trigger"]=="scheduled"));
 }
 
-// The I/O worker is the only task that touches the SD card, RAM queue and LCD state.
-// Transfer ownership of a single bounded buffer through two one-slot queues.
+// The I/O worker owns all file handles. ESP-MQTT copies each message into
+// its outbox. Archive exactly one source record on a matching QoS 1 PUBACK.
 namespace {
-QueueHandle_t jobs=nullptr, replies=nullptr;
+String broker, token, caPem;
 char body[RECORD_LIMIT+1], ackId[33];
-bool sending=false, fromRam=false;
+bool sending=false, fromRam=false, configured=false, started=false;
 String sourceFile;
 File days, pending;
-uint32_t nextScan=0, nextTry=0, confirmed=0;
+uint32_t nextScan=0, nextTry=0, confirmed=0, sendAt=0, retryStart=0;
+int messageId=-1;
 const char* report="Waiting for data";
 
 void resetScan() {
   pending.close();
   days.close();
-}
-int sendBody() {
-  WiFiClient client;
-  HTTPClient http;
-  http.setConnectTimeout(1800);
-  http.setTimeout(3000);
-  http.setReuse(false);
-  if (!http.begin(client, farmHost,farmPort, "/api/v1/readings")) return -1;
-  http.addHeader("Content-Type","application/json");
-  http.addHeader("Authorization",String("Bearer ")+farmKey);
-  int code=http.POST((uint8_t*)body,strlen(body));
-  if (code==200 || code==201) {
-    JsonDocument d;
-    if (http.getSize()<1 || http.getSize()>256 || deserializeJson(d,http.getString()) ||
-        strcmp(d["reading_id"] | "",ackId) ||
-        strcmp(d["status"] | "",code==201?"saved":"duplicate")) code=-100;
-  }
-  http.end();
-  return code;
-}
-void networkWorker(void*) {
-  uint8_t go;
-  for (;;) {
-    if (xQueueReceive(jobs,&go,portMAX_DELAY)==pdTRUE) {
-      int code=sendBody();
-      xQueueSend(replies,&code,portMAX_DELAY);
-    }
-  }
-}
-void uploadStart() {
-  jobs=xQueueCreate(1,sizeof(uint8_t));
-  replies=xQueueCreate(1,sizeof(int));
-  if (!jobs || !replies || xTaskCreate(networkWorker,"farmPOST",10240,nullptr,1,nullptr)!=pdPASS) {
-    jobs=nullptr;
-    report="Uploader failed";
-    event("http_task_failed");
-  }
 }
 bool validId(const String& id) {
   if (id.length()!=32) return false;
@@ -349,7 +278,7 @@ bool nextFile() {
     scheduledPath="";
     if (loadRecord(path)) return true;
   }
-  if (!days) days=SD.open("/readings");
+  if (!days) days=SD.open("/tbreadings");
   if (!days) { nextScan=millis()+3000; return false; }
   if (!pending) {
     bool directory=false;
@@ -372,7 +301,7 @@ bool loadRecord(const String& file) {
   if (f.read((uint8_t*)body,n)!=n) return false;
   body[n]=0;
   JsonDocument d;
-  if (deserializeJson(d,body) || id!=(d["reading_id"] | "")) return false;
+  if (deserializeJson(d,static_cast<const char*>(body)) || id!=(d["reading_id"] | "")) return false;
   sourceFile=file;
   id.toCharArray(ackId,sizeof(ackId));
   return true;
@@ -395,29 +324,36 @@ bool archiveFile() {
   return check==body && SD.rename(sourceFile.c_str(),dest.c_str());
 }
 void uploadTick(uint32_t now) {
-  if (!jobs) return;
+  if (!configured) return;
+  if (!started) {
+    if(!connected || !due(now,retryStart)) return;
+    if(!clockValid()) { report="Waiting for NTP"; return; }
+    started=tbStart(broker.c_str(),token.c_str(),caPem.c_str());
+    if(!started) { report="MQTT init failed"; retryStart=now+15000; return; }
+    report="Waiting for data";
+  }
   if (sending) {
-    int code;
-    if (xQueueReceive(replies,&code,0)!=pdTRUE) return;
-    sending=false;
-    if (code==201 || code==200) {
+    if (tbAck(messageId)) {
+      sending=false;
       bool ok=false;
       if (fromRam) {
         if (ramCount && ram[ramHead].id==ackId) { removeHead(); ok=true; }
       } else ok=archiveFile();
-      if (ok) ++confirmed;
-      report=ok?"Last upload OK":"Check SD archive";
-      event(String("http_ack ")+code+" id="+ackId+(ok?"":" archive_failed"));
-      nextTry=now+(ok?250:3000);
-    } else {
-      report=code==401?"Check upload key":code==409?"ID conflict":
-             code==400?"Bad reading":"Retry in 5 s";
-      event(String("http_error ")+code+" id="+ackId);
-      nextTry=now+5000;
+      if(ok) ++confirmed;
+      report=ok?"Last PUBACK OK":"Check SD archive";
+      event(String("tb_puback id=")+ackId+(ok?"":" archive_failed"));
+      nextTry=now+(ok?1200:10000);
+    } else if(now-sendAt>=90000 && connected) {
+      // Clear an expired or unacknowledged outbox before retrying from SD.
+      tbReset();
+      sending=started=false;
+      report="PUBACK timeout";
+      retryStart=millis()+15000;
+      event("tb_ack_timeout");
     }
     return;
   }
-  if (!connected || !due(now,nextTry)) return;
+  if (!connected || !tbConnected() || !due(now,nextTry)) return;
   nextTry=now+80;
   fromRam=ramCount>0;
   if (fromRam) {
@@ -425,37 +361,39 @@ void uploadTick(uint32_t now) {
     r.json.toCharArray(body,sizeof(body));
     r.id.toCharArray(ackId,sizeof(ackId));
   } else if (!card || (!priorityPath.length() && !scheduledPath.length() && !due(now,nextScan)) || !nextFile()) return;
-  uint8_t go=1;
-  sending=xQueueSend(jobs,&go,0)==pdTRUE;
-  if (sending) report="Uploading...";
+  std::string payload;
+  if(!tb::makePayload(body,ackId,payload)) {
+    report="Check queued record";
+    event(String("tb_bad_record id=")+ackId);
+    nextTry=now+5000;
+    return;
+  }
+  messageId=tbSend(payload.c_str());
+  sending=messageId>0;
+  sendAt=now;
+  report=sending?"Waiting for PUBACK":"MQTT retry";
+  if(!sending) nextTry=now+5000;
+}
+bool configureEndpoint() {
+  if(!card) return false;
+  File f=SD.open("/config/thingsboard.json",FILE_READ);
+  JsonDocument d;
+  if(!f || !f.size() || f.size()>512 || deserializeJson(d,f)) return false;
+  f.close();
+  broker=d["host"] | "";
+  token=d["token"] | "";
+  if((broker!="mqtt.thingsboard.cloud" && broker!="mqtt.eu.thingsboard.cloud") ||
+     token.length()<8 || token.length()>128 || token=="REPLACE_ME") return false;
+  for(size_t i=0;i<token.length();i++) if(token[i]<33 || token[i]>126) return false;
+  File cert=SD.open("/config/tb-cloud-root-ca.pem",FILE_READ);
+  if(!cert || !cert.size() || cert.size()>16384) return false;
+  caPem=cert.readString();
+  return caPem.indexOf("-----BEGIN CERTIFICATE-----")>=0 &&
+         caPem.indexOf("-----END CERTIFICATE-----")>=0;
 }
 }
 const char* serverStatus() { return report; }
 uint32_t serverCount() { return confirmed; }
-
-String farmHost, farmKey;
-uint16_t farmPort=8000;
-static bool configureEndpoint(){
-  if(card && SD.exists("/config/server.json")){
-    File f=SD.open("/config/server.json");
-    JsonDocument d;
-    if(!f || f.size()>512 || deserializeJson(d,f))return false;
-    farmHost=d["host"] | "";
-    farmPort=d["port"] | 0;
-    farmKey=d["key"] | "";
-  } else {
-#if __has_include("ServerConfig.h")
-    farmHost=FARM_HOST;farmPort=FARM_PORT;farmKey=FARM_KEY;
-#else
-    return false;
-#endif
-  }
-  IPAddress ip;
-  if(!ip.fromString(farmHost) || farmPort!=8000 || farmKey.length()!=48)return false;
-  if(!(ip[0]==10 || (ip[0]==172 && ip[1]>=16 && ip[1]<=31) || (ip[0]==192 && ip[1]==168)))return false;
-  for(size_t i=0;i<48;i++)if(!isxdigit((unsigned char)farmKey[i]))return false;
-  return true;
-}
 
 void storageStart() {
   WiFi.persistent(false);
@@ -471,23 +409,21 @@ void storageStart() {
   configTime(0,0,"pool.ntp.org","time.google.com");
   event("gateway_started");
   inspectCard();
-  if(configureEndpoint()){
-    event("server="+farmHost+":"+farmPort);
-    uploadStart();
-  } else {
-    farmHost="";farmKey="";
-    report="Check server.json";
-    event("Server disabled: use /config/server.json or build with ServerConfig.h");
+  configured=configureEndpoint();
+  if(configured) event("tb_host="+broker);
+  else {
+    report="Check TB config";
+    event("TB disabled. Check /config/thingsboard.json and /config/tb-cloud-root-ca.pem, then reboot");
   }
   flushLogs();
 }
 void storageTick(bool busy) {
   networkTick();
-  if (busy) return; // Avoid SD latency while timing a downlink ACK.
+  if (busy) return; // Avoid SD writes during the LoRa exchange.
   const uint32_t now=millis();
   static uint32_t check=0, flush=0;
   if (now-check>=10000) { check=now; inspectCard(); }
-  scheduledTick();
+
   uploadTick(now);
   if (now-flush<1000) return;
   flush=now;

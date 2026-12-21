@@ -3,221 +3,151 @@
 #include <time.h>
 #include <hd44780.h>
 #include <hd44780ioClass/hd44780_I2Cexp.h>
-#include "ButtonPanel.h"
 #include "GatewayState.h"
-
+#include "ButtonPanel.h"
 
 namespace {
-enum Page { Clock, Network, Storage, Server, Node, Led, DisplayTest, PageCount, Readings };
-constexpr int buttonPins[]={32,17,16};
-constexpr int blueLed=2;
+constexpr int buttonPins[]={32,17,16},ledPin=2;
 hd44780_I2Cexp lcd;
 ButtonPanel panel;
-GatewayState s{};
-Page page=Clock;
-bool lcdOK=false, skipped=false, failed=false, target=true, dirty=true;
-String previous[4];
-uint32_t nextDraw=0, ticket=0;
-Action lastAction=Action::Sample;
-Status immediate=Status::Idle;
-bool waitingWorker=false;
-Sample selected{};
-bool latest=true;
-
-void row(int n,String line) {
-  if (line.length()>20) line.remove(20);
-  if (line==previous[n]) return;
-  previous[n]=line;
-  while (line.length()<20) line+=' ';
-  lcd.setCursor(0,n);
-  lcd.print(line);
+GatewayState view{};
+enum Page { Home, Readings, AirPage, Calibration, Network, Storage, Cloud, Clock, DisplayTest, UVPage, Pages, Edit };
+Page page=Home;
+uint8_t node=1,field=0;
+farm::Editor edit;
+Latest historical{};
+bool browsing=false;
+String old[4],message;
+uint32_t nextDraw=0, ticket=0, until=0;
+bool screenOK=false,failed=false,pending=false,dirty=true;
+void row(int n,String line){
+  if(line.length()>20)line.remove(20);
+  if(line==old[n])return;
+  old[n]=line;while(line.length()<20)line+=' ';
+  lcd.setCursor(0,n);lcd.print(line);
 }
-void screen(const String& a,const String& b,const String& c,const String& d) {
-  row(0,a); row(1,b); row(2,c); row(3,d);
+void screen(String a,String b,String c,String d){
+  row(0,a);row(1,b);row(2,c);
+  row(3,int32_t(millis()-until)<0 && message.length()?message:d);
 }
-const char* statusText(Status st) {
-  switch (st) {
-  case Status::Queued: return "Request queued";
-  case Status::Waiting: return "Waiting for reply";
-  case Status::SentError: return "TX failed / retry";
-  case Status::NoRadio: return "Radio unavailable";
-  case Status::Timeout: return "No reply / timeout";
-  case Status::Fresh: return "Live reading arrived";
-  case Status::SensorError: return "Sensor read error";
-  case Status::LedOn: return "ACK LED ON";
-  case Status::LedOff: return "ACK LED OFF";
-  default: return "Ready";
+void note(String msg){message=msg;until=millis()+3200;dirty=true;}
+String label(){return String(node<10?"N0":"N")+unsigned(node);}
+String decimal(int32_t v){return String(v/1000.,3);}
+String value(double v){return String(v,2);}
+void clockScreen(){
+  time_t t=time(nullptr);if(t<1609459200){screen("Farm clock / UTC+7","Waiting for NTP","","MODE next");return;}
+  t+=7*3600;struct tm local;gmtime_r(&t,&local);
+  char date[21],clock[9];strftime(date,sizeof date,"%a %d %b %Y",&local);
+  strftime(clock,sizeof clock,"%H:%M:%S",&local);
+  screen("Farm clock / UTC+7",date,clock,"MODE next");
+}
+void draw(){
+  if(!screenOK)return;
+  if(view.boot!=Boot::Done){screen("FarmTB  Mode B",view.wifi?"Wi-Fi connected":"Starting network...",view.card?"SD mounted":"Checking storage",view.radio?"Radio ready":"Starting radio");return;}
+  const auto& l=(browsing && page==Readings)?historical:view.latest[node-1];const auto& p=view.profiles[node-1];
+  const auto c=p.coeff[field];
+  const String state=view.busyNode==node?(view.confirmedPoll?"Measuring...":"Waiting for ACK"):view.waitingNode==node?"Queued":
+    !l.sequence?"Waiting":l.status;
+  switch(page){
+    case Home:
+      screen(label()+" "+state,String(SESSIONS_PER_DAY[node-1])+"/day  "+unsigned(VALID_SAMPLES)+" samples",
+             view.busyNode==node?(view.confirmedPoll?String("Last ACK ")+unsigned(view.completed)+"/"+unsigned(VALID_SAMPLES):String("Poll attempt ")+unsigned(view.attempt)):
+             l.sequence?String(farm::source(l.origin))+" "+unsigned(l.valid)+"/"+unsigned(l.goal):String("Gateway polling"),
+             "NEXT node   SET read");break;
+    case Readings:
+      screen(label()+" "+farm::captions[field],l.ok?String("Avg ")+value(l.raw[field]):String(l.status),
+          l.ok?String("Out ")+value(l.corrected[field]):"No valid average",
+          browsing?String("Past #")+l.sequence+" hold >":"NEXT field  SET read");break;
+    case AirPage:
+      screen(label()+" Air "+(l.sequence?l.airStatus:"waiting"),
+         l.goal && l.airCount==l.goal?String("C ")+value(l.airC)+" RH "+value(l.rh)+"%":
+            String("Valid ")+unsigned(l.airCount)+"/"+unsigned(l.goal),
+         l.mode?String(farm::modeLabel(l.mode))+" wakes "+l.wakes:String("No wake data"),
+         "MODE next   SET read");break;
+    case Calibration:
+      screen(label()+" "+farm::captions[field]+" v"+p.version,String("Gain ")+decimal(c.gain),
+        String("Offset ")+decimal(c.offset),"NEXT field  SET edit");break;
+    case Edit:
+      if(edit.stage<2){
+        screen(label()+" "+farm::captions[field],String(edit.stage?"Offset ":"Gain ")+decimal(edit.stage?edit.value.offset:edit.value.gain),
+          String("Step ")+decimal(edit.step()),(millis()/2400)%2?"Hold MODE = reset":"NEXT + / hold -");
+      }else screen(label()+" Save changes?",String("G")+decimal(edit.value.gain)+" B"+decimal(edit.value.offset),
+        l.ok?String("New ")+value(edit.value.apply(l.raw[field])):String("No preview"),"SET save MODE cancel");
+      break;
+    case Network:screen(view.wifi?"Wi-Fi connected":"Wi-Fi offline",view.ssid,view.ip,String(view.rssi)+" dBm");break;
+    case Storage:screen(view.card?"SD mounted":"SD unavailable",String(view.capacityMiB)+" MiB",view.storage,String("RAM queue ")+view.queued+"/8");break;
+    case Cloud:screen("ThingsBoard MQTT",view.endpoint,view.serverMessage,String("PUBACK ")+view.uploads);break;
+    case Clock:clockScreen();break;
+    case UVPage:
+      screen(label()+" UV SEN0636",l.sequence?String(l.uvStatus):String("Awaiting session"),
+             l.goal && l.uvCount==l.goal?String("UVI ")+value(l.uvIndex)+" Max risk "+unsigned(l.uvRisk):String("No UV average"),
+             "MODE home");break;
+    case DisplayTest:screen("LCD 2004 / Mode B","12345678901234567890","MODE SET NEXT","MODE next");break;
+    default:break;
   }
 }
-void drawBoot() {
-  const char* skip="MODE skips to menu";
-  switch (s.boot) {
-  case Boot::Profile: screen("Smart farm gateway","Loading Wi-Fi...","Reading SD profile",skip); break;
-  case Boot::WifiWait: screen("Connecting Wi-Fi",s.ssid[0]?s.ssid:"Loading profile...","Waiting for DHCP",skip); break;
-  case Boot::WifiResult: screen(s.bootWifiOK?"Wi-Fi connected":"Wi-Fi offline",s.bootName,
-                                s.bootWifiOK?s.bootIP:"Retry in background",skip); break;
-  case Boot::SdCheck: screen("Gateway storage","Checking microSD...","Mount point /sd",skip); break;
-  case Boot::SdResult: screen(s.card?"SD mounted":"SD unavailable",s.card?"Mount: /sd":"Retry in background",
-                              s.card?"Folder: /readings":"RAM buffer: 8 slots",skip); break;
-  case Boot::RadioInit: screen("Gateway LoRa","Starting M24...","Local radio test",skip); break;
-  case Boot::NodeWait: screen("Gateway radio ready","Listening for node","Node 01",skip); break;
-  case Boot::NodeResult: screen(s.radio?"Gateway radio ready":"Gateway radio failed",
-                                s.nodeAtBoot?"Node 01 heard":"Node 01 not heard","Opening menu...",skip); break;
-  default: break;
-  }
+void issue(bool save){
+  if(pending){note("Wait for gateway");return;}
+  Request r;r.ticket=++ticket;r.node=node;r.issued=millis();
+  if(save){r.action=Action::Save;r.value=edit.value;r.version=edit.version;r.field=edit.field;}
+  pending=xQueueSend(requests,&r,0)==pdTRUE;
+  if(!pending)note("Busy - try again");
+  else if(save)page=Calibration;
 }
-String age(uint64_t seen) {
-  uint64_t seconds=uptimeSeconds()-seen;
-  if (seconds<60) return String((unsigned long)seconds)+"s";
-  if (seconds<3600) return String((unsigned long)(seconds/60))+"m";
-  if (seconds<86400) return String((unsigned long)(seconds/3600))+"h";
-  return String((unsigned long)(seconds/86400))+"d";
-}
-void drawClock() {
-  time_t t=time(nullptr);
-  if (t<1609459200) {
-    screen("Farm clock / UTC+7","Waiting for time",s.wifi?"NTP sync pending":"Wi-Fi offline","MODE next page");
+void press(int key,ButtonPanel::Event kind){
+  dirty=true;until=0;message="";
+  if(view.boot!=Boot::Done)return;
+  const bool tap=kind==ButtonPanel::Tap;
+  if(page==Edit){
+    if(key==0){
+      if(tap || edit.stage==2){page=Calibration;note("Edit cancelled");}
+      else {edit.reset();note("Default in draft");}
+    }else if(key==1){
+      if(!tap){if(edit.stage<2)edit.cycle();return;}
+      if(edit.stage==2)issue(true);else {++edit.stage;edit.stepIndex=1;}
+    }else edit.change(tap?1:-1);
     return;
   }
-  t+=7*3600;
-  struct tm local;
-  gmtime_r(&t,&local);
-  char day[21],clock[9];
-  strftime(day,sizeof(day),"%a %d %b %Y",&local);
-  strftime(clock,sizeof(clock),"%H:%M:%S",&local);
-  screen("Farm clock / UTC+7",day,clock,"MODE next page");
-}
-Status actionStatus(bool sample) {
-  if ((lastAction==Action::Sample)==sample && immediate!=Status::Idle) return immediate;
-  return sample?s.liveStatus:s.ledStatus;
-}
-void older() {
-  if (!s.count) return;
-  unsigned i=0;
-  if (!latest) {
-    while (i<s.count && (s.samples[i].p.session!=selected.p.session ||
-                         s.samples[i].p.sequence!=selected.p.sequence)) ++i;
-  }
-  unsigned index=i+1<s.count?i+1:0;
-  selected=s.samples[index];
-  latest=index==0;
-}
-void drawReadings() {
-  Status result=actionStatus(true);
-  const String controls="NEXT older  SET live";
-  if (!s.count) {
-    screen("Node 01 / readings","No readings yet",statusText(result),controls);
-    return;
-  }
-  const Sample& sample=latest?s.samples[0]:selected;
-  const auto& p=sample.p;
-  if(p.soilPacket){
-    const auto& x=p.probe;
-    String title=String(x.confirmed?"Soil #":"TEST #")+p.sequence;
-    if(result==Status::Queued || result==Status::Waiting || result==Status::SentError)
-      title=statusText(result);
-    if(!p.valid){
-      String why=String("Probe: ")+soil::label(x.code);
-      if(x.exception)why+=String(" ")+x.exception;
-      screen(title,why,String(x.name())+" "+x.baud,controls);
-    } else if((millis()/3500)%2==0) {
-      screen(title,String("T ")+String(x.temp10()/10.,1)+"C  M "+String(x.w[0]/10.,1)+"%",
-             String("EC ")+x.w[2]+" pH "+String(x.ph100()/100.,2),controls);
-    } else {
-      screen(title,String("N ")+x.w[4]+" P "+x.w[5],String("K ")+x.w[6]+" mg/kg",controls);
+  if(page==Readings && key==2 && kind==ButtonPanel::Hold){
+    const uint32_t current=browsing?historical.sequence:view.latest[node-1].sequence;
+    for(const auto& h:view.history){
+      if(h.node==node && h.reading.sequence<current){
+        historical=h.reading;browsing=true;return;
+      }
     }
-    return;
+    browsing=false;note("Latest session");return;
   }
-  String value=p.valid?String("T ")+String(p.temp10/10.0,1)+"C RH "+String(p.rh10/10.0,1)+"%":"DHT11 read error";
-  String detail=String(latest?"Latest ":"History ")+age(sample.seen)+" ago";
-  if (result!=Status::Idle && result!=Status::Fresh && result!=Status::SensorError) detail=statusText(result);
-  screen(String("Node 01 #")+p.sequence,value,detail,controls);
-}
-void draw() {
-  if (!lcdOK) return;
-  if (!skipped && s.boot!=Boot::Done && !failed) { drawBoot(); return; }
-  switch (page) {
-  case Clock: drawClock(); break;
-  case Network:
-    screen(s.wifi?"Wi-Fi connected":"Wi-Fi offline",s.ssid[0]?s.ssid:"Loading profile",
-           s.wifi?s.ip:"Awaiting DHCP",s.wifi?String("Signal ")+s.rssi+" dBm":"Retry in background");
-    break;
-  case Storage:
-    screen(s.card?"SD mounted at /sd":"SD unavailable",s.card?String("Card ")+s.capacityMiB+" MiB":"Waiting for card",
-           s.storage,String("RAM queue ")+s.queued+"/8"); break;
-  case Server:
-    screen("Farm server / HTTP",s.endpoint,
-           s.wifi?s.serverMessage:"Wi-Fi offline",String("Confirmed: ")+s.uploads); break;
-  case Node: {
-    String link=!s.radio?"Radio unavailable":!s.lastNode?"No packet yet":
-                uptimeSeconds()-s.lastNode<=65?"Node online":"Node stale";
-    screen(!s.count?"Node 01":s.samples[0].p.soilPacket?"Node 01 / Soil 7":"Node 01 / DHT11",link,s.lastNode?String("Last heard ")+age(s.lastNode)+" ago":"Last heard: never",
-           "SET view readings"); break;
-  }
-  case Readings: drawReadings(); break;
-  case Led:
-    if (s.count && s.samples[0].p.soilPacket) {screen("Soil node","LED not assigned","GPIO9 kept for BOOT","MODE next page");break;}
-    screen("Node 01 / LED port 9",target?"Target ON":"Target OFF",statusText(actionStatus(false)),"NEXT change SET send"); break;
-  case DisplayTest: screen("1 LCD2004 TEST     1","2 1234567890123456 2","3 ABCDEFGHIJKLMNOP 3","4 MODE to continue 4"); break;
-  default: break;
-  }
-}
-void issue(Action action) {
-  if (waitingWorker || s.busy) return;
-  lastAction=action;
-  if (!s.radio || failed) { immediate=Status::NoRadio; return; }
-  Request request{action,++ticket,millis()};
-  waitingWorker=xQueueSend(requests,&request,0)==pdTRUE;
-  immediate=waitingWorker?Status::Queued:Status::Timeout;
-}
-void press(int key) {
-  dirty=true;
-  if (!skipped && s.boot!=Boot::Done) {
-    if (key==0) skipped=true;
-    return;
-  }
-  if (key==0) {
-    page=page==Readings?Node:Page((page+1)%PageCount);
-    return;
-  }
-  if (page==Node && key==1) { latest=true; page=Readings; }
-  else if (page==Readings && key==2) older();
-  else if (page==Readings && key==1) { latest=true; issue(Action::Sample); }
-  else if (page==Led && key==2) target=!target;
-  else if (page==Led && key==1 && !(s.count && s.samples[0].p.soilPacket)) issue(target?Action::LedOn:Action::LedOff);
+  if(!tap)return;
+  if(key==0){browsing=false;page=Page((page+1)%Pages);return;}
+  if(key==2 && page==Home){
+    for(int i=0;i<12;i++){node=node%12+1;if(SESSIONS_PER_DAY[node-1])break;}
+  }else if(key==2&&(page==Readings||page==Calibration))field=(field+1)%7;
+  else if(key==1&&page==Calibration){edit.begin(node,field,view.profiles[node-1]);page=Edit;}
+  else if(key==1&&(page==Home||page==Readings||page==AirPage)){browsing=false;issue(false);}
 }
 }
-
-void startGateway() {
-  Serial.begin(115200);
-  pinMode(blueLed,OUTPUT);
-  for (int pin:buttonPins) pinMode(pin,INPUT_PULLUP);
-  Wire.begin(21,22);
-  lcdOK=lcd.begin(20,4)==0;
-  Serial.println(lcdOK?"[LCD OK] 20x4":"[LCD FAIL] Check I2C wiring and backpack");
-  if (lcdOK) { lcd.backlight(); lcd.clear(); drawBoot(); }
-  updates=xQueueCreate(1,sizeof(GatewayState));
-  requests=xQueueCreate(1,sizeof(Request));
-  if (!updates || !requests || xTaskCreatePinnedToCore(gatewayWorker,"farmIO",12288,nullptr,1,nullptr,0)!=pdPASS) {
-    failed=true; skipped=true;
-    Serial.println("[FAIL] Gateway worker did not start");
-    if (lcdOK) screen("Gateway start failed","I/O task unavailable","Press EN to restart","");
+void startGateway(){
+  Serial.begin(115200);pinMode(ledPin,OUTPUT);
+  for(int pin:buttonPins)pinMode(pin,INPUT_PULLUP);
+  for(int i=0;i<12;i++)if(SESSIONS_PER_DAY[i]){node=i+1;break;}
+  Wire.begin(21,22);screenOK=lcd.begin(20,4)==0;
+  if(screenOK){lcd.backlight();lcd.clear();draw();}
+  updates=xQueueCreate(1,sizeof(GatewayState));requests=xQueueCreate(2,sizeof(Request));
+  if(!updates||!requests||xTaskCreatePinnedToCore(gatewayWorker,"farmIO",16384,nullptr,1,nullptr,0)!=pdPASS){
+    failed=true;Serial.println("[FAIL] Worker setup");if(screenOK)screen("Gateway start failed","Press EN","","");
   }
 }
-void tickGateway() {
-  if (failed) { delay(20); return; }
-  if (xQueueReceive(updates,&s,0)==pdTRUE && waitingWorker && s.ticket==ticket) {
-    waitingWorker=false;
-    immediate=Status::Idle;
+void tickGateway(){
+  if(failed){delay(20);return;}
+  if(xQueueReceive(updates,&view,0)==pdTRUE && pending && view.ticket==ticket){
+    pending=false;note(view.notice);
   }
   uint32_t now=millis();
-  for (int i=0;i<3;++i)
-    if (panel.sample(i,digitalRead(buttonPins[i])==LOW,now)>0) press(i);
-  digitalWrite(blueLed,panel.led(now)?HIGH:LOW);
-  if (dirty || int32_t(now-nextDraw)>=0) {
-    draw();
-    dirty=false;
-    nextDraw=now+150;
+  for(int i=0;i<3;i++){
+    auto k=panel.sample(i,digitalRead(buttonPins[i])==LOW,now);
+    if(k!=ButtonPanel::None)press(i,k);
   }
+  digitalWrite(ledPin,panel.led(now)?HIGH:LOW);
+  if(dirty||int32_t(now-nextDraw)>=0){draw();dirty=false;nextDraw=now+150;}
   delay(1);
 }

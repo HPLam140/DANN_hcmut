@@ -9,6 +9,8 @@ class RadioLink {
   Module pins;
   SX1262 radio;
   bool active=false;
+  uint32_t lastCheck=0;
+  uint8_t badFlags=0;
   bool listen() {
     int16_t rc=radio.startReceive();
     active=rc==RADIOLIB_ERR_NONE;
@@ -48,13 +50,45 @@ public:
     bool rx=listen();
     return rc==0 && rx;
   }
-  bool receive(uint8_t address,farm::Packet& out) {
-    if (!active || !digitalRead(irq)) return false;
+  bool receive(uint8_t address,farm::Packet& out,bool afterWake=false) {
+    if(!active)return false;
+    // Read the radio before any RX restart. Reinitializing here would
+    // discard a poll buffered while the processor was asleep.
+    const bool asserted=digitalRead(irq);
+#if RADIOLIB_VERSION_MAJOR >= 8
+    if(afterWake || !asserted){
+      if(!afterWake && millis()-lastCheck<100)return false;
+      lastCheck=millis();
+      const uint32_t flags=radio.getIrqFlags();
+      if(flags==0xffff || flags==0xffffffffUL){
+        if(++badFlags>=3){badFlags=0;active=false;}
+        return false;
+      }
+      badFlags=0;
+      // SX1262 GetIrqStatus bit 1 is RxDone. CRC errors go to readData.
+      if(!(flags&0x0002u)){
+        if(asserted || (flags&0x0260u))listen();
+        return false;
+      }
+      if(!asserted && !afterWake)Serial.printf("[RF] RX by SPI only, check DIO1 GPIO%d\n",irq);
+    }
+#else
+    if(!asserted)return false;
+#endif
     uint8_t b[farm::maxBytes];
     size_t len=radio.getPacketLength();
     int16_t rc=radio.readData(b,len > sizeof(b) ? sizeof(b) : (len ? len : 1));
     if (rc==0) { rssi=radio.getRSSI(); snr=radio.getSNR(); }
     listen();
-    return rc==0 && farm::decode(b,len,address,out);
+    if(rc!=0){
+      Serial.printf("[RF] read error %d len=%u\n",rc,unsigned(len));return false;
+    }
+    if(!farm::decode(b,len,address,out)){
+      if(len>=6 && len<=sizeof b && b[0]=='F' && b[1]=='G' && b[5]!=address)return false;
+      Serial.printf("[RF] rejected frame len=%u version=%d kind=%d\n",
+        unsigned(len),len>=3?int(b[2]):-1,len>=4?int(b[3]):-1);
+      return false;
+    }
+    return true;
   }
 };

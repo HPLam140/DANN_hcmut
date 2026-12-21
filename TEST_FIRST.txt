@@ -1,0 +1,46 @@
+FarmTB B.3 Awake | WeAct ESP32-C3, node 01 only
+
+A. Quick test with the existing B.3 firmware
+Reset only the C3. Open Serial Monitor at 115200 with Newline. Send awake
+within 120 seconds. Confirm mode=debug. Leave the gateway running.
+After 3 minutes, press SET once on its Home screen. Wait for the poll
+to finish. Try again at 5 and 10 minutes. This setting ends at reset.
+
+B. To keep the C3 awake across resets or get more detailed logs
+Extract All in Windows. Open SoilNode/SoilNode.ino from the extracted
+folder and upload only to the C3. Use the same libraries as B.3 and USB
+CDC On Boot enabled. Do not erase flash. This package is for node 01.
+Keep the B.3 gateway sketch, dashboard, SD card and token unchanged.
+
+If the port disappears, close Serial Monitor, hold BOOT and tap RESET,
+release BOOT, reselect the C3 port and upload. After uploading, tap RESET
+with BOOT released. Open the monitor at 115200 with Newline.
+
+The debug build keeps the radio listening and the processor awake by
+default. Expect [Alive] with radio=ready mode=debug every 3 seconds when
+idle. It can pause for 13 to 20 seconds or longer while sampling.
+The gateway still starts each session. Run the tests in A without
+sending awake. Match each poll by its full ID across both boards.
+
+[Poll] RX         The C3 decoded a gateway request.
+[Node TX] ACK     Local transmit and RX restart status. 0/5 is expected
+                  here because sampling has not started yet.
+[Result]          The C3 finished processing the poll.
+[LoRa] ... TX     The local send finished. This cannot confirm delivery.
+[Poll] NODE ACK   The gateway accepted an acknowledgment or progress.
+no_node_ack       The gateway received no matching ACK or final reply.
+
+If [Alive] continues but [Poll] RX never appears, check that the gateway
+sent to N01 and examine the radio link and node reception. If RX appears
+but local=error follows, capture the radio error code. If local=ok and
+TX appear but the gateway still shows no_node_ack, capture the gateway
+[Poll] and [RF] lines for the same poll. Remove credentials before sharing.
+
+If every awake test passes, send normal at the C3 to try two-second
+timer sleep until reset. USB can go silent. Repeat the same LCD test
+using the gateway. A repeatable failure only during this test points
+to the sleep/wake path. Reset the C3 to restore the awake default.
+This diagnostic build draws more power. Test on stable power.
+
+Host simulations passed. Actual radio, power and board behavior still
+require hardware verification.
