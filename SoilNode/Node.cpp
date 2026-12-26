@@ -169,6 +169,7 @@ void respond(const farm::Packet& request) {
   Serial.printf("[Air] %s valid=%u/%u",farm::airStatus(cached),unsigned(cached.airValid),unsigned(cached.goal));
   if(cached.airValid==cached.goal)Serial.printf(" %.2f C %.2f %%RH",cached.airC,cached.rh);
   Serial.println();
+  uv::report(cached);
   Serial.printf("[Result] %08lx-%08lx elapsed=%lu ms\n",(unsigned long)cached.session,
     (unsigned long)cached.sequence,(unsigned long)(millis()-started));
   Serial.printf("[LoRa] N%02u %s poll=%08lx-%lu %s good=%u/%u attempts=%u status=%s\n",
@@ -217,10 +218,7 @@ void process(String cmd){
     else Serial.println("[Air] no valid DHT11 frame on GPIO0");
     return;
   }
-  if(cmd=="uv"){
-    Serial.printf("[SEN0636] %s, last session %s\n",FARM_SEN0636?"enabled":"disabled",cached.nodeSeq?farm::uvStatus(cached):"none");
-    return;
-  }
+  if(cmd=="uv"){uv::diagnose(cached);return;}
   if(cmd=="status"){help();return;}
   if(cmd=="check"){
     Serial.println("Read-only check. Each trial reads one word. No probe settings are changed.");
