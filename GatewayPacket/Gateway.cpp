@@ -79,9 +79,11 @@ void draw(){
     case Cloud:screen("ThingsBoard MQTT",view.endpoint,view.serverMessage,String("PUBACK ")+view.uploads);break;
     case Clock:clockScreen();break;
     case UVPage:
-      screen(label()+" UV SEN0636",l.sequence?String(l.uvStatus):String("Awaiting session"),
+      screen(label()+" UV "+(l.sequence?l.uvStatus:"waiting"),
              l.goal && l.uvCount==l.goal?String("UVI ")+value(l.uvIndex)+" Max risk "+unsigned(l.uvRisk):String("No UV average"),
-             "MODE home");break;
+             String("Valid ")+unsigned(l.uvCount)+"/"+unsigned(l.goal)+
+               (l.goal && l.uvCount==l.goal?String(" ")+String(l.uvMv,1)+"mV":String("")),
+             "MODE home   SET read");break;
     case DisplayTest:screen("LCD 2004 / Mode B","12345678901234567890","MODE SET NEXT","MODE next");break;
     default:break;
   }
@@ -123,7 +125,7 @@ void press(int key,ButtonPanel::Event kind){
     for(int i=0;i<12;i++){node=node%12+1;if(SESSIONS_PER_DAY[node-1])break;}
   }else if(key==2&&(page==Readings||page==Calibration))field=(field+1)%7;
   else if(key==1&&page==Calibration){edit.begin(node,field,view.profiles[node-1]);page=Edit;}
-  else if(key==1&&(page==Home||page==Readings||page==AirPage)){browsing=false;issue(false);}
+  else if(key==1&&(page==Home||page==Readings||page==AirPage||page==UVPage)){browsing=false;issue(false);}
 }
 }
 void startGateway(){

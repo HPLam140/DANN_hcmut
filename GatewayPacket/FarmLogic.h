@@ -3,9 +3,11 @@
 #include "FarmSettings.h"
 
 namespace farm {
+// Keep the existing ThingsBoard series. N, P and K are expressed in ppm by mass.
+// Each probe unit previously reported as 1 mg/kg is 1 ppm. Only EC uses tdsFactor.
 constexpr const char* keys[fields]={"moisture","temp","tds_ppm","ph","n","p","k"};
-constexpr const char* captions[fields]={"Moisture","Temp C","TDS ppm","pH","Nitrogen","Phosphorus","Potassium"};
-constexpr const char* columns[fields]={"moisture_pct","soil_temp_c","tds_ppm","ph","n_mg_kg","p_mg_kg","k_mg_kg"};
+constexpr const char* captions[fields]={"Moisture","Temp C","TDS ppm","pH","N ppm","P ppm","K ppm"};
+constexpr const char* columns[fields]={"moisture_pct","soil_temp_c","tds_ppm","ph","n_ppm","p_ppm","k_ppm"};
 constexpr int32_t maxOffset[fields]={100000,100000,20000000,14000,5000000,5000000,5000000};
 struct Pair {
   int32_t gain=1000, offset=0; // thousandths

@@ -8,6 +8,7 @@
 #include "TbLink.h"
 #include <Preferences.h>
 #include "GatewayState.h"
+#include "UvRecord.h"
 
 QueueHandle_t updates=nullptr, requests=nullptr;
 uint64_t uptimeSeconds() { return uint64_t(esp_timer_get_time())/1000000; }
@@ -66,7 +67,7 @@ void bootTick() {
     break;
   case Boot::RadioInit:
     if (elapsedBoot()>=350) {
-      bool ok=radio.begin();
+      bool ok=radio.begin(true);
       event(ok?"LoRa ready":"LoRa init failed");
       retryRadioAt=millis()+15000;
       stage(Boot::NodeResult);
@@ -84,15 +85,17 @@ farm::Scheduler schedule;
 struct Job {farm::Packet p{};char rpc[33]{};};
 Job active{},waiting{};
 farm::Profile frozen;
-struct Result {char poll[22]{},status[24]{},airStatus[16]{};uint8_t node=0,count=0;};
+struct Result {char poll[22]{},status[24]{},airStatus[16]{},uvStatus[16]{};uint8_t node=0,count=0,uvCount=0;};
 Result results[16];
 unsigned pos=0;
 uint32_t resumeAt=0,startedAt=0;
-bool anyTx=false;
+bool anyTx=false,anyStarted=false;
 uint8_t reportedAttempts=0;
 const char* failReason(){
   if(state.confirmedPoll)return "result_timeout";
-  return anyTx?"no_node_ack":"radio_tx_error";
+  if(anyStarted && !radio.ready())return "radio_rx_error";
+  if(anyTx)return "no_node_ack";
+  return anyStarted?"tx_unconfirmed":"radio_tx_error";
 }
 uint64_t ms64(){return uint64_t(esp_timer_get_time())/1000;}
 void keyFor(char* key,unsigned node){snprintf(key,9,"node%02u",node);}
@@ -151,7 +154,8 @@ void statusOf(unsigned n,const char* id,JsonDocument& out){
   if(state.waitingNode==n){namePoll(waiting.p,key);if(!strcmp(id,key)){out["state"]="queued";return;}}
   if(state.busyNode==n){namePoll(active.p,key);if(!strcmp(id,key)){out["state"]=state.confirmedPoll?"measuring":"queued";out["count"]=state.completed;return;}}
   for(const Result& r:results)if(r.node==n&&!strcmp(id,r.poll)){
-    out["state"]=r.status;out["count"]=r.count;out["air"]=r.airStatus;return;
+    out["state"]=r.status;out["count"]=r.count;out["air"]=r.airStatus;
+    out["uv_status"]=r.uvStatus;out["uv_count"]=r.uvCount;return;
   }
   out["state"]="unknown";
 }
@@ -246,23 +250,25 @@ void finish(const farm::Packet* reply){
       unsigned(p.node),farm::modeLabel(last.mode),(unsigned long)last.wakes,
       air,unsigned(last.airCount),unsigned(p.goal));
   }
-  const char* uvState=reply?farm::uvStatus(*reply):"no_result";
+  const char* uvState=farm::writeUvRecord(d,reply);
   strlcpy(last.uvStatus,uvState,sizeof last.uvStatus);
-  d["uv_status"]=uvState;
-  if(reply && reply->uvEnabled){
-    d["uv_count"]=last.uvCount=reply->uvValid;
-    d["uv_attempts"]=reply->uvAttempts;
-    if(reply->uvValid==p.goal){
-      d["uv_index"]=last.uvIndex=reply->uvIndex;
-      d["uv_mv"]=last.uvMv=reply->uvMv;
-      d["uv_risk"]=last.uvRisk=reply->uvRisk;
-    }
+  strlcpy(result.uvStatus,uvState,sizeof result.uvStatus);
+  result.uvCount=last.uvCount=reply && reply->uvEnabled?reply->uvValid:0;
+  if(reply && reply->uvEnabled && reply->uvValid==p.goal){
+    last.uvIndex=reply->uvIndex;last.uvMv=reply->uvMv;last.uvRisk=reply->uvRisk;
   }
+  Serial.printf("[UV] N%02u %s %s valid=%u/%u",unsigned(p.node),result.poll,
+                uvState,unsigned(last.uvCount),unsigned(p.goal));
+  if(last.uvCount==p.goal)Serial.printf(" UVI=%.2f mV=%.1f max_risk=%u",
+                last.uvIndex,last.uvMv,unsigned(last.uvRisk));
+  Serial.println();
   d["node_ack"]=state.confirmedPoll;
   d["progress_valid"]=state.completed;
   d["poll_ms"]=uint32_t(millis()-startedAt);
   if(active.rpc[0])d["request_id"]=active.rpc;
   if(reply){
+    Serial.printf("[RF] N%02u reply RSSI=%.1f dBm SNR=%.2f dB tries=%u\n",
+                  unsigned(p.node),radio.rssi,radio.snr,unsigned(attempts));
     const auto& info=reply->info;
     d["sequence"]=reply->nodeSeq;d["node_boot"]=reply->nodeBoot;
     d["attempts"]=reply->attempts;d["rssi_dbm"]=radio.rssi;d["snr_db"]=radio.snr;
@@ -280,6 +286,9 @@ void finish(const farm::Packet* reply){
       d[farm::columns[j]]=last.corrected[j];
       auto pair=coefficients.add<JsonArray>();pair.add(c.gain);pair.add(c.offset);
     }
+    Serial.printf("[NPK] N%02u %s ppm avg=%.2f/%.2f/%.2f out=%.2f/%.2f/%.2f\n",
+                  unsigned(p.node),result.poll,last.raw[4],last.raw[5],last.raw[6],
+                  last.corrected[4],last.corrected[5],last.corrected[6]);
   }
   for(int k=11;k>0;k--)state.history[k]=state.history[k-1];
   state.history[0].node=p.node;state.history[0].reading=last;
@@ -292,17 +301,20 @@ void finish(const farm::Packet* reply){
 }
 void transmit(){
   ++attempts;state.attempt=attempts;
-  const bool ok=radio.send(active.p);
-  anyTx=anyTx||ok;
-  // First poll allows two missed 2-second wake checks plus radio overhead.
-  // A fresh ACK extends this immediately. On a retry a matching completed
-  // session is cached. Without a confirmed ACK allow a full measurement.
-  const uint32_t wait=!ok?2000UL:attempts==1?7000UL:
+  const RadioLink::Tx tx=radio.send(active.p);
+  const bool done=tx==RadioLink::Tx::Done;
+  anyTx=anyTx||done;
+  anyStarted=anyStarted||tx!=RadioLink::Tx::NotStarted;
+  // Missing TxDone does not prove that the node missed the poll. Keep
+  // listening for a matching ACK, progress or final response in that case.
+  // Use a short backoff only if no transmission could be started at all.
+  const uint32_t wait=!anyStarted?2000UL:attempts==1?7000UL:
                       state.confirmedPoll?12000UL:farm::deadlineMs(active.p.goal);
+  const char* label=done?"sent":tx==RadioLink::Tx::Unconfirmed?"TX unconfirmed":"TX start failed";
   deadline=millis()+wait;
   Serial.printf("[Poll] N%02u %08lx-%08lx try=%u %s budget=%lu ms\n",unsigned(active.p.node),
      (unsigned long)active.p.session,(unsigned long)active.p.sequence,unsigned(attempts),
-     ok?"sent":"TX failed",(unsigned long)wait);
+     label,(unsigned long)wait);
 }
 void radioTick(){
   farm::Packet reply;
@@ -345,7 +357,7 @@ void radioTick(){
   else return;
   state.busyNode=active.p.node;
   state.confirmedPoll=false;state.completed=0;reportedAttempts=0;
-  anyTx=false;startedAt=millis();
+  anyTx=false;anyStarted=false;startedAt=millis();
   frozen=state.profiles[state.busyNode-1];attempts=0;transmit();publish();
 }
 }
@@ -360,11 +372,12 @@ void gatewayWorker(void*){
     bootTick();
     if(state.boot==Boot::Done){
       if(!planned){schedule.start(ms64());planned=true;}
-      if(!radio.ready() && dueAt(retryRadioAt)){radio.begin();retryRadioAt=millis()+15000;}
+      if(!radio.ready() && dueAt(retryRadioAt)){radio.begin(true);retryRadioAt=millis()+15000;}
       panelTick();radioTick();
     }
     rpcTick();
-    storageTick(false);
+    // Keep Wi-Fi alive but defer SD maintenance while awaiting radio frames.
+    storageTick(state.busyNode!=0);
     vTaskDelay(1);
   }
 }

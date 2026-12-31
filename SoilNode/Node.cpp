@@ -101,7 +101,7 @@ soil::Frame sample(){
   if(!s.code && !s.plausible())s.code=soil::RANGE;
   goodProfile=s.code==soil::OK;
   if(sampling)return s;
-  if(goodProfile)Serial.printf("[%s %s] T=%.1f C Moisture=%.1f %% TDS_est=%.2f ppm pH=%.2f N/P/K=%u/%u/%u mg/kg\n",
+  if(goodProfile)Serial.printf("[%s %s] T=%.1f C Moisture=%.1f %% TDS_est=%.2f ppm pH=%.2f N/P/K=%u/%u/%u ppm\n",
     s.name(),s.confirmed?"USER VERIFIED":"UNVERIFIED",s.temp10()/10.,s.w[0]/10.,
     s.w[2]*farm::tdsFactor,s.ph100()/100.,unsigned(s.w[4]),unsigned(s.w[5]),unsigned(s.w[6]));
   else Serial.printf("[Probe] %s. No measurement values published.\n",soil::label(s.code));
@@ -147,7 +147,9 @@ void respond(const farm::Packet& request) {
           sumT+=t;sumRH+=rh;++reply.airValid;
         }
       }
-      if(!AIR_ENABLED && reply.valid==reply.goal && round>=reply.goal && ultraviolet.pending(reply))delay(farm::gapMs);
+      // Space UV-only retries even if the DHT11 has already completed.
+      if(round>=reply.goal && reply.valid==reply.goal && (!AIR_ENABLED || reply.airValid==reply.goal)
+         && ultraviolet.pending(reply))delay(farm::gapMs);
       ultraviolet.take(reply);
       if(reply.valid==reply.goal && (!AIR_ENABLED || reply.airValid==reply.goal) && !ultraviolet.pending(reply))break;
       if(round+1<reply.goal+farm::retrySamples && millis()-lastUpdate>=10000){
@@ -170,6 +172,10 @@ void respond(const farm::Packet& request) {
   if(cached.airValid==cached.goal)Serial.printf(" %.2f C %.2f %%RH",cached.airC,cached.rh);
   Serial.println();
   uv::report(cached);
+  if(farm::complete(cached))
+    Serial.printf("[NPK] %08lx-%08lx mean N/P/K=%.2f/%.2f/%.2f ppm\n",
+                  (unsigned long)cached.session,(unsigned long)cached.sequence,
+                  cached.mean[4],cached.mean[5],cached.mean[6]);
   Serial.printf("[Result] %08lx-%08lx elapsed=%lu ms\n",(unsigned long)cached.session,
     (unsigned long)cached.sequence,(unsigned long)(millis()-started));
   Serial.printf("[LoRa] N%02u %s poll=%08lx-%lu %s good=%u/%u attempts=%u status=%s\n",
@@ -198,6 +204,7 @@ void help(){
   Serial.printf("[LoRa] %s  [SCM] GPIO20 RXD / GPIO21 TXD, auto direction\n",linkRadio.ready()?"ready":"offline");
   Serial.printf("Profile %s %lu %u %u 8N1 | %s | %s\n",cfg.name(),(unsigned long)cfg.baud,
       unsigned(cfg.id),unsigned(cfg.fn),cfg.confirmed?"user verified":"UNVERIFIED",paused?"paused":"active");
+  Serial.println("uv = live SEN0636 test and last poll summary");
   Serial.println("status | sample | pause | resume | read <baud> <id> <3 or 4> <offset> <count>");
   Serial.println("profile <block|split|block100> <baud> <id> <3 or 4> | confirm | unconfirm");
   Serial.println("check = read-only trials at ID in profile | loop = paused UART loopback, disconnect SCM first");
@@ -300,6 +307,8 @@ void runSoil(){
   const bool forceCheck=afterWake;
   afterWake=false;
   if(linkRadio.receive(NODE_NUMBER,request,forceCheck) && !paused){
+    if(powerMode()!=farm::Timer)
+      Serial.printf("[RF] poll RSSI=%.1f dBm SNR=%.2f dB\n",linkRadio.rssi,linkRadio.snr);
     delay(35);respond(request);
   }
   static uint32_t heartbeat=0;

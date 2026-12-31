@@ -27,7 +27,6 @@ constexpr uint8_t addr=0x23, regPid=0x00, regMv=0x06, regIndex=0x07, regRisk=0x0
 constexpr uint16_t pid=0x427C;
 constexpr uint32_t busHz=50000;      // slow clock tolerates longer field cables
 constexpr uint16_t busTimeoutMs=40;  // a stuck transfer never blocks the node
-constexpr uint16_t maxMv=3300, maxIndex=20, maxRisk=4;
 constexpr uint8_t tries=2;           // per sample, bus recovery in between
 
 enum Error : uint8_t { None=0, NoBus, NoAck, Short, Range, Mismatch };
@@ -80,8 +79,8 @@ inline bool ack(){
 // One 16-bit input register. Returns None or an Error code.
 inline uint8_t readWord(uint8_t reg,uint16_t& out){
   Wire.beginTransmission(addr);
-  Wire.write(reg);
-  if(Wire.endTransmission(true)!=0)return NoAck;
+  const bool written=Wire.write(reg)==1;
+  if(Wire.endTransmission(true)!=0 || !written)return NoAck;
   if(Wire.requestFrom(addr,size_t(2))!=2){
     while(Wire.available())Wire.read();
     return Short;
@@ -99,7 +98,7 @@ inline uint8_t readOnce(Sample& s){
   if(!e){delay(2);e=readWord(regIndex,s.index);}
   if(!e){delay(2);e=readWord(regRisk,s.risk);}
   if(e)return e;
-  if(s.mv>maxMv || s.index>maxIndex || s.risk>maxRisk)return Range;
+  if(!farm::uvInRange(s.index,s.mv,s.risk))return Range;
   const int d=int(s.risk)-int(expectedRisk(s.index));
   if(d>1 || d<-1)return Mismatch; // torn or corrupted register set
   return None;
@@ -132,9 +131,15 @@ inline bool sample(Sample& s){
 inline bool start(){
   for(uint8_t t=0;t<3;t++){
     if(t){clearBus();delay(20);}
-    if(ack()){Sample s;readOnce(s);delay(5);return true;}
+    if(!ack()){
+      if(busUp()){++stats().noAck;stats().last=NoAck;}
+      continue;
+    }
+    Sample s;
+    const uint8_t e=readOnce(s);
+    count(e);
+    if(e==None){delay(5);return true;}
   }
-  stats().last=NoAck;
   return false;
 }
 inline void report(const farm::Packet& p){
@@ -151,8 +156,8 @@ inline void diagnose(const farm::Packet& last){
   Serial.printf("[SEN0636] I2C 0x%02X SDA=GPIO%d SCL=GPIO%d %lu Hz\n",
     addr,FARM_UV_SDA,FARM_UV_SCL,(unsigned long)busHz);
   const bool found=start();
-  Serial.printf("[SEN0636] address %s\n",found?"ACK":
-    "no ACK. Check switch=I2C, D/R->SDA, C/T->SCL, VCC->3V3, GND");
+  Serial.printf("[SEN0636] probe=%s\n",found?"ok":errorLabel(stats().last));
+  if(!found)Serial.println("Check switch=I2C, D/R->SDA, C/T->SCL, VCC->3V3, GND");
   if(found){
     uint16_t id=0;
     if(readWord(regPid,id)==None)
@@ -189,12 +194,17 @@ struct Session {
   }
   // The gateway rejects uvAttempts above goal+retrySamples.
   bool room(const farm::Packet& p)const{return p.uvAttempts<p.goal+farm::retrySamples;}
-  bool pending(const farm::Packet& p)const{return online && p.uvValid<p.goal && room(p);}
+  // An offline sensor can recover on the very next slot. Stop once the
+  // remaining slots cannot yield a full average, even if they all succeed.
+  bool pending(const farm::Packet& p)const{
+    return p.uvEnabled && p.uvValid<p.goal && room(p) &&
+           p.uvAttempts-p.uvValid<=farm::retrySamples;
+  }
   void take(farm::Packet& p){
 #if FARM_SEN0636
-    if(!p.uvEnabled || p.uvValid>=p.goal || !room(p))return;
+    if(!pending(p))return;
     ++p.uvAttempts;
-    if(!online && !(online=start()))return; // late re-probe, the session is not extended
+    if(!online && !(online=start()))return; // bounded late re-probe
     Sample s;
     if(!sample(s)){
       if(++misses>=2)online=false;

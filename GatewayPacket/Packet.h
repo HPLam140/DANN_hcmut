@@ -10,6 +10,12 @@ constexpr double tdsFactor=0.64;
 constexpr uint8_t gateway=0, maxNodes=12, fields=7;
 constexpr size_t pollBytes=16, legacyBytes=66, airBytes=80, maxBytes=92;
 constexpr uint8_t retrySamples=2;
+// SEN0636 limits used by both endpoints. UVI 20 is our plausibility cap.
+constexpr uint16_t uvMaxMv=3300, uvMaxIndex=20, uvMaxRisk=4;
+inline bool uvInRange(float index,float mv,int risk){
+  return isfinite(index) && index>=0 && index<=uvMaxIndex &&
+         isfinite(mv) && mv>=0 && mv<=uvMaxMv && risk>=0 && risk<=uvMaxRisk;
+}
 constexpr uint32_t gapMs=1000;
 enum Kind : uint8_t { Poll=1, Reply=2, Progress=3 };
 enum Origin : uint8_t { Scheduled=1, Dashboard=2, Panel=3 };
@@ -167,9 +173,8 @@ inline bool decode(const uint8_t* b,size_t len,uint8_t destination,Packet& p){
     uint32_t u=get32(b+84),v=get32(b+88);
     memcpy(&p.uvIndex,&u,4);memcpy(&p.uvMv,&v,4);
     if(b[80]!=1 || p.uvValid>p.goal || p.uvValid>p.uvAttempts ||
-       p.uvAttempts>p.goal+retrySamples || p.uvRisk>4 ||
-       !isfinite(p.uvIndex)||p.uvIndex<0||p.uvIndex>=65535||
-       !isfinite(p.uvMv)||p.uvMv<0||p.uvMv>=65535 ||
+       p.uvAttempts>p.goal+retrySamples ||
+       !uvInRange(p.uvIndex,p.uvMv,p.uvRisk) ||
        (p.uvValid<p.goal && (u||v||p.uvRisk)))return false;
   }
   const float low[fields]={0,-40,0,3,0,0,0},high[fields]={100,80,20000,9,1999,1999,1999};

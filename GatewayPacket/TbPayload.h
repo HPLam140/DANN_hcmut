@@ -69,14 +69,28 @@ inline bool makePayload(const char* raw, const char* expected, std::string& out)
     if(record["uv_status"].is<const char*>()){
       v[root+"uv_status"]=record["uv_status"];
       if(record["uv_count"].is<int>())v[root+"uv_count"]=record["uv_count"];
-      if(record["uv_status"]=="ok" && record["uv_count"].as<int>()>=5 &&
-          record["uv_count"].as<int>()==record["target_count"].as<int>() &&
-          record["uv_index"].is<double>() && record["uv_mv"].is<double>() && record["uv_risk"].is<int>()){
+      const int goal=record["target_count"] | 0;
+      const int attempts=record["uv_attempts"] | -1;
+      if(attempts>=0)v[root+"uv_attempts"]=attempts;
+      // Older SD records may not carry attempts. A malformed UV section
+      // must never produce a false zero or drop the soil and air channels.
+      const bool uvOk=record["uv_status"]=="ok" && farm::validCount(goal) &&
+          record["uv_count"].is<int>() && record["uv_count"].as<int>()==goal &&
+          (record["uv_attempts"].isNull() || (attempts>=goal && attempts<=goal+farm::retrySamples)) &&
+          record["uv_index"].is<double>() && record["uv_mv"].is<double>() && record["uv_risk"].is<int>() &&
+          farm::uvInRange(record["uv_index"].as<float>(),record["uv_mv"].as<float>(),record["uv_risk"].as<int>());
+      v[root+"uv_ok"]=uvOk;
+      if(!uvOk && record["uv_status"]=="ok")v[root+"uv_status"]="invalid";
+      if(uvOk){
         v[root+"uv_index"]=record["uv_index"];
         v[root+"uv_mv"]=record["uv_mv"];
         v[root+"uv_risk"]=record["uv_risk"];
       }
     }
+    // RSSI and SNR describe the final node reply as received at the gateway.
+    if(record["rssi_dbm"].is<double>())v[root+"rssi_dbm"]=record["rssi_dbm"];
+    if(record["snr_db"].is<double>())v[root+"snr_db"]=record["snr_db"];
+    if(record["radio_attempts"].is<int>())v[root+"radio_attempts"]=record["radio_attempts"];
     // Pre-upgrade SD records lack these keys. Preserve their original data.
     if(record["air_status"].is<const char*>()){
       v[root+"air_status"]=record["air_status"];
@@ -90,9 +104,17 @@ inline bool makePayload(const char* raw, const char* expected, std::string& out)
       }
     }
     if(good){
+      JsonObjectConst row=record.as<JsonObjectConst>();
       for(unsigned j=0;j<farm::fields;++j){
-        auto val=record[farm::columns[j]];
-        auto rawMean=record["averages"][j];
+        // Older v3 files in the SD queue used mass-based mg/kg field names.
+        // Read them without rescaling. A present but invalid new value must fail.
+        const char* key=farm::columns[j];
+        if(j>=4 && j<=6 && row[key].isUnbound()){
+          static constexpr const char* legacyNpk[]={"n_mg_kg","p_mg_kg","k_mg_kg"};
+          key=legacyNpk[j-4];
+        }
+        JsonVariantConst val=row[key];
+        auto rawMean=row["averages"][j];
         if(!val.is<double>() || !rawMean.is<double>())return false;
         v[root+farm::keys[j]]=val.as<double>();
         v[root+"raw_"+farm::keys[j]]=rawMean.as<double>();
